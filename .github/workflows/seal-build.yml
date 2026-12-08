@@ -1,0 +1,158 @@
+name: seal-build
+
+# Upstream spring-data-rest 3.7.x has no GitHub Actions build/test CI (only the
+# project-board automation in project.yml); it builds on Jenkins. This workflow
+# mirrors the Jenkinsfile "test: baseline (main)" (JDK 8) and
+# "test: baseline (JDK 17)" stages on GitHub runners:
+#   MongoDB 4.4 replica set rs0 on 127.0.0.1:27017, then
+#   ./mvnw -s settings.xml clean dependency:list test -Dsort -U -B -Pit
+# with `package` instead of `test` so the module jars are produced. The
+# spring53-next stages need Spring snapshots from repo.spring.io, which is no
+# longer publicly reachable, so they are not mirrored. The release jar is
+# uploaded from the JDK 8 leg (published MANIFEST: Build-Jdk-Spec 1.8).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["8", "17"]
+    name: build (JDK ${{ matrix.java }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Maven settings (route retired repo.spring.io repositories to Maven Central)
+        run: |
+          cat > "$RUNNER_TEMP/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Start MongoDB 4.4 replica set (as in the Jenkinsfile)
+        run: |
+          docker run -d --name mongodb --network host mongo:4.4.12 --replSet rs0 --bind_ip_all
+          sleep 10
+          docker exec mongodb mongo --eval "rs.initiate({_id: 'rs0', members:[{_id: 0, host: '127.0.0.1:27017'}]});"
+          sleep 15
+          docker exec mongodb mongo --eval "rs.status().ok"
+
+      - name: Build and test
+        env:
+          MAVEN_OPTS: "-Duser.name=jenkins"
+        run: |
+          ./mvnw -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s "$RUNNER_TEMP/settings.xml" -B -e --no-transfer-progress clean package -Pit -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s "$RUNNER_TEMP/settings.xml" -B -e --no-transfer-progress clean dependency:list package -Dsort -U -Pit
+          fi
+
+      - name: List skipped tests with reasons and the test summary
+        if: always()
+        run: |
+          shopt -s nullglob globstar
+          files=(**/target/surefire-reports/TEST-*.xml)
+          if [ ${#files[@]} -eq 0 ]; then echo "no surefire reports"; exit 0; fi
+          python3 - "${files[@]}" <<'EOF'
+          import os, re, sys, xml.etree.ElementTree as ET
+
+          def assumption(module, classname, name):
+              # Assume/@Disabled skips can carry no message in the surefire XML;
+              # print the guard from the test source as the reason.
+              path = os.path.join(module, "src/test/java", classname.split("$")[0].replace(".", "/") + ".java")
+              method = re.sub(r"[\[{(].*$", "", name)
+              candidates = [path] if os.path.exists(path) else []
+              # Inherited test methods (e.g. CommonWebTests in spring-data-rest-tests-core)
+              # live in another module: fall back to every test source declaring the method.
+              for d, _, fs in os.walk("."):
+                  if "/src/test/java" in d and "/target" not in d:
+                      candidates += [os.path.join(d, x) for x in fs if x.endswith(".java")]
+              for p in candidates:
+                  hit = guard_in(p, method)
+                  if hit:
+                      return hit
+              return None
+
+          def guard_in(path, method):
+              lines = open(path, encoding="utf-8").read().splitlines()
+              for i, line in enumerate(lines):
+                  if re.search(r"\bvoid\s+" + re.escape(method) + r"\s*\(", line):
+                      for back in lines[max(0, i - 4):i]:
+                          if "@Disabled" in back or "@Ignore" in back:
+                              return back.strip()
+                      for body in lines[i + 1:i + 40]:
+                          if "@Test" in body:
+                              break
+                          if "assume" in body:
+                              return body.strip()
+              return None
+
+          # Why specific inherited tests trip their assumption guard.
+          KNOWN = {
+              "nic": "CommonWebTests.nic() runs only for stores whose test class overrides "
+                     "getPayloadToPost() with sample POST payloads (JpaWebTests does); "
+                     "GeodeWebTests and MongoWebTests keep the empty default from "
+                     "AbstractWebIntegrationTests, so assumeFalse(payloads.isEmpty()) aborts it by design",
+          }
+
+          total = fail = err = skip = 0
+          per_module = {}
+          for f in sys.argv[1:]:
+              module = os.path.dirname(os.path.dirname(os.path.dirname(f))) or "."
+              root = ET.parse(f).getroot()
+              for tc in root.iter("testcase"):
+                  total += 1
+                  m = per_module.setdefault(module, [0, 0])
+                  m[0] += 1
+                  s = tc.find("skipped")
+                  if s is not None:
+                      skip += 1
+                      m[1] += 1
+                      msg = " ".join((s.get("message") or (s.text or "")).split())
+                      guard = assumption(module, tc.get("classname"), tc.get("name"))
+                      if guard:
+                          msg = f"{msg} | guard in source: {guard}" if msg else f"guard in source: {guard}"
+                      reason = KNOWN.get(re.sub(r"[\[{(].*$", "", tc.get("name")))
+                      if reason:
+                          msg = f"{msg} | reason: {reason}"
+                      print(f"SKIPPED: {tc.get('classname')}.{tc.get('name')} -- {msg or 'no message'}")
+                  elif tc.find("failure") is not None:
+                      fail += 1
+                  elif tc.find("error") is not None:
+                      err += 1
+          for module, (n, s) in sorted(per_module.items()):
+              print(f"Module {module}: {n} testcases, {s} skipped")
+          print(f"Surefire summary: {total} testcases, {total - skip - fail - err} passed, {fail} failures, {err} errors, {skip} skipped")
+          EOF
+
+      - name: Upload artifact
+        if: matrix.java == '8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-rest-core-jar
+          path: spring-data-rest-core/target/spring-data-rest-core-3.7.0.jar
+          if-no-files-found: error
